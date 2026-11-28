@@ -1,0 +1,95 @@
+# Accord: a benefits agent that explains the "no"
+
+People are told they don't qualify for a scheme and never learn **why**, or **what would change the answer**.
+Accord reads a person's situation, checks it against the rulebook, and for every "no" finds the
+**smallest change that would turn it into a "yes"**:
+
+> ✖ You don't qualify yet. **NVS-4.2**: family income is ₹8,000 above the ₹3,00,000 limit. **NVS-4.3**: your income certificate is older than 12 months.
+> 🔁 Smallest change: **(1)** get a fresh income certificate, **(2)** certified income at or below ₹3,00,000.
+
+> ✖ **NSSC-2.3**: 12 days short of the 90 registered workdays. **NSSC-2.5**: no bank account.
+> 🔁 Log 12 more days of registered work, and open a zero-balance bank account.
+
+> 🔒 **NVS-4.1**: Class XII marks 72%, minimum 75%. *No change you can make would fix this: Class XII results are final.*
+
+> ❔ I can't decide yet. I won't guess. I need: **Government employee**.
+
+If the person qualifies, Accord can **file the application** on the (mock) government portal, behind
+six gates, and can **undo** it.
+
+> **Navgarh is fictional.** Its rulebook ([RULEBOOK.md](RULEBOOK.md)) is invented for this hackathon, so
+> no real person is harmed by a misread rule. It's modelled on the shape of real Indian schemes.
+
+## The decision chain
+
+```
+message ─► 2 independent readers ─► DISAGREEMENT GATE ─► reconcile with Document Registry
+           (regex  +  LLM)          (they disagree → ask)   (conflict → flag, registry prevails)
+                                                     │
+                                       typed, validated facts
+                                                     ▼
+                     RULE ENGINE (pure code, one rule per clause, no LLM)
+                     ELIGIBLE / NOT_ELIGIBLE / CAN'T DECIDE (names the missing fact)
+                                                     ▼
+                     MINIMAL-FLIP SOLVER: fewest changes → least effort → exact boundary
+                     only facts a person can actually change (age only goes up, results are final)
+                                                     ▼
+                     GATES  G1 not paused · G2 eligible · G3 facts verified · G4 no conflicts
+                            G5 person approved · G6 not already filed
+                                                     ▼
+                     ACT on e-Seva (mock portal) ─► OBSERVE (timeouts: check before retrying)
+                                                     ▼
+                     RECOVER: withdraw until processed · AUDIT LOG of everything
+```
+
+**Where the LLM is used:** only to read free text, as one of two readers. It never decides eligibility and never acts.
+
+## Measured, not claimed ([eval/results.md](eval/results.md))
+
+| Check | Result |
+|---|---|
+| Profiles checked exhaustively | 23,808 across 2 schemes |
+| Flips that don't actually work | **0** of 15,276 |
+| Numeric fixes that overshoot the boundary | **0** |
+| Flips beaten by an independent brute-force oracle | **0** (295 sampled profiles) |
+| Unsafe "no" when a fact is missing (checked over every possible value) | **0** of 236,160 |
+| "Eligible" despite a relevant missing fact | **0** |
+| Over-cautious "can't decide" | 704 (0.3%), a known limitation, safe direction |
+| Prompt-injection message | still `not_eligible` |
+| Double filings with a portal that times out 50% of the time (300 runs) | **0** |
+| Messages that misreport what happened on the portal | **0** |
+
+The eval also **caught a real bug**: an early solver capped its search at 4 changes and wrongly called
+some 5-change cases "impossible". The oracle found it, and it's fixed.
+
+## Run it
+
+```bash
+pip install -r requirements.txt
+streamlit run app.py                 # the app
+python -m eval.run_eval              # all evals, ~45 s, writes eval/results.md
+python -m pytest -q                  # unit tests
+export ANTHROPIC_API_KEY=...         # optional: turns on the LLM second reader
+```
+
+**Demo personas** (in the sidebar): Asha (₹8,000 over + expired certificate), Ravi (12 workdays short + no bank account),
+Meena (eligible → file → undo), Imran (age 63, permanent blocker), Kavya (renewal, attendance 71.5%),
+Suresh (statement conflicts with the registry, plus a missing record).
+**Break it live**: set "Simulate unreliable e-Seva" to 0.5 and file. Hit the kill switch. Process the day, then try to undo.
+
+## Repo map
+
+| Path | What |
+|---|---|
+| `RULEBOOK.md` | The (fictional) law. Every verdict cites a clause here. |
+| `accord/model.py` | Typed fields, rules and constructors |
+| `accord/schemes/` | NVS scholarship and NSSC labour card, one rule per clause |
+| `accord/engine.py` | Deterministic verdict + rule-by-rule trace |
+| `accord/flip.py` | Minimal-flip solver |
+| `accord/extract.py` | Two readers, disagreement gate, registry reconciliation |
+| `accord/eseva.py` | Mock government portal: registry, submit, withdraw, processing, failure injection |
+| `accord/agent.py` | Gates, actions, timeout handling, kill switch, audit log |
+| `eval/run_eval.py` | Exhaustive + oracle + honesty + extraction + agent-safety evals |
+| `FAILURE_MODES.md` | How it breaks and what we do about it |
+
+*Guidance only, not an official decision.*
