@@ -118,12 +118,15 @@ def md(s: str):
     st.markdown(s, unsafe_allow_html=True)
 
 
+APP_VERSION = "3"   # bump when Accord/ESeva change, so a stale cached agent from old code is never reused
+
+
 @st.cache_resource
-def get_agent() -> Accord:
+def get_agent(version: str) -> Accord:
     return Accord(ESeva(os.path.join(DATA, "eseva.db")), os.path.join(DATA, "accord.db"))
 
 
-ag = get_agent()
+ag = get_agent(APP_VERSION)
 OPERATOR_PIN = os.getenv("OPERATOR_PIN", "navgarh")
 
 SAMPLES = {
