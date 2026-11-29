@@ -27,7 +27,14 @@ Today an operator tells someone "you're not eligible" and they leave without kno
 reads out the clause and the smallest fix ("get a fresh income certificate; you're ₹8,000 over"), files only for
 verified applicants, and routes anything unclear to a queue a person actually works.
 
-**Pilot partner:** _[fill in: e.g. the scholarship cell at <your college>, or a named CSC operator in <town>]_.
+**First real user test.** Anamika, a 3rd-year B.Tech student at Prestige College who has applied for
+scholarships herself, used Accord with her own real situation, without coaching. Her verdict: *"this actually makes
+complex work look easier and is pretty useful"* (spelling lightly corrected). One user is not a study; it is a
+first signal that the explanation of a "no" lands with the person it is meant for.
+
+**Target institutional owner: the college scholarship cell** (not yet contacted). Scholarship cells field the
+same "why was I rejected / what do I need" questions every application season, and already check students'
+documents, which is exactly the operator role in Accord (verify identity, correct records with a note, work the queue).
 
 ### How Navgarh maps onto real schemes
 
