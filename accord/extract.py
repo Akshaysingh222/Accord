@@ -9,6 +9,8 @@ conflict is always surfaced, never silently overwritten).
 """
 from __future__ import annotations
 
+import datetime
+import hashlib
 import json
 import os
 import re
@@ -165,19 +167,31 @@ def read_message(text: str) -> Reading:
         put("other_scholarship", True, m.span(), hedged_ok=False)
 
     cert = r"(?:income certificate|(?:aay )?praman patra|certificate)"
+    this_year = datetime.date.today().year
     m = re.search(NEG + r"\s+(?:\w+\s+){0,3}income certificate|income certificate\s+" + NEG, t)
     if m:
         put("income_certificate", "none", m.span())
     else:
-        m = (re.search(cert + r"[^.]{0,40}(?:expired|old|purana|last year|pichle saal|20(?:1\d|2[0-4]))", t)
-             or re.search(r"(?:expired|old|purana) " + cert, t))
-        if m:
-            put("income_certificate", "expired", m.span())
-        else:
-            m = (re.search(cert + r"[^.]{0,40}(?:new|valid|this year|recent|fresh|is saal)", t)
+        # A year alone decides only when it is unambiguous: 2+ calendar years ago is certainly older than
+        # 12 months; "last year" / "pichle saal" / "old" could be 3 months or 23 months -> unclear, ask.
+        my = re.search(cert + r"[^.]{0,40}?\b((?:19|20)\d\d)\b", t)
+        vague = (re.search(cert + r"[^.]{0,40}(?:last year|pichle saal|pichhle saal|old|purana|purani)", t)
+                 or re.search(r"(?:old|purana|purani) " + cert, t))
+        clear_expired = (re.search(cert + r"[^.]{0,40}(?:expired|over a year old|more than a year old)", t)
+                         or re.search(r"expired " + cert, t))
+        fresh = (re.search(cert + r"[^.]{0,40}(?:\bnew\b|valid|this year|recent|fresh|is saal)", t)
                  or re.search(r"(?:new|valid|recent|fresh) " + cert, t))
-            if m:
-                put("income_certificate", "valid", m.span())
+        if clear_expired:
+            put("income_certificate", "expired", clear_expired.span())
+        elif my and int(my.group(1)) <= this_year - 2:
+            put("income_certificate", "expired", my.span())
+        elif my and int(my.group(1)) == this_year - 1 or vague:
+            span = (my or vague).span()
+            used.append(span)
+            amb["income_certificate"] = ("the certificate's date isn't precise enough (" +
+                                         t[span[0]:span[1]].strip() + "). It is only valid if issued in the last 12 months")
+        elif fresh or (my and int(my.group(1)) == this_year):
+            put("income_certificate", "valid", (fresh or my).span())
 
     for m in re.finditer(r"(?:not a|no|not)\s+(?:a\s+)?(?:government|govt|sarkari)\s+(?:employee|job|naukri|servant)|"
                          r"(?:government|govt|sarkari)\s+(?:employee|job|naukri)\s+(?:nahi|nahin|nhi)", t):
@@ -296,9 +310,22 @@ class ReadReport:
         return out
 
 
+def message_id(statement: str) -> str:
+    """Stable id for a message, so confirmations and corrections are tied to the text they were made against."""
+    norm = " ".join((statement or "").lower().split())
+    return hashlib.sha1(norm.encode()).hexdigest()[:12]
+
+
+def _conf(entry, current_msg):
+    """Confirmation entries are {'value': v, 'msg': id}; a bare value means 'made against the current message'."""
+    if isinstance(entry, dict) and "value" in entry:
+        return entry["value"], entry.get("msg", current_msg)
+    return entry, current_msg
+
+
 def reconcile(scheme: Scheme, statement: str, registry: Optional[dict],
               confirmations: Optional[dict] = None, use_llm: bool = True,
-              corrections: Optional[set] = None) -> tuple[dict[str, Fact], ReadReport]:
+              corrections=None, overrides: Optional[dict] = None) -> tuple[dict[str, Fact], ReadReport]:
     reading = read_message(statement or "")
     regex, ambiguous = reading.values, reading.ambiguous
     llm_available = bool(os.getenv("ANTHROPIC_API_KEY")) and os.getenv("ACCORD_LLM", "on") != "off"
@@ -307,7 +334,12 @@ def reconcile(scheme: Scheme, statement: str, registry: Optional[dict],
                         bool(use_llm and llm_available and statement and llm is None))
     reg = (registry or {}).get("facts", {})
     confirmations = confirmations or {}
-    corrections = corrections or set()
+    msg = message_id(statement)
+    # a correction tick counts only for the message it was ticked on
+    if isinstance(corrections, dict):
+        corrections = {n for n, m in corrections.items() if m == msg}
+    corrections = set(corrections or ())
+    overrides = overrides or {}
     facts: dict[str, Fact] = {}
 
     for f in scheme.fields:
@@ -322,13 +354,26 @@ def reconcile(scheme: Scheme, statement: str, registry: Optional[dict],
         stated_vals = {v for k, v in src.items() if k in ("regex", "llm")}
         stated = next(iter(stated_vals)) if len(stated_vals) == 1 and n not in ambiguous else None
 
-        if n in confirmations and validate(f, confirmations[n]) is not None:
-            cv = validate(f, confirmations[n])
+        if n in overrides:            # an e-Seva operator corrected this fact, with a note (highest authority)
+            ov = overrides[n]
+            src["operator"] = ov["value"]
+            facts[n] = Fact(n, ov["value"], Status.VERIFIED, src,
+                            f"Set by operator {ov['operator']}: {ov['note']}")
+            continue
+
+        cv_raw, cmsg = _conf(confirmations[n], msg) if n in confirmations else (None, None)
+        cv = validate(f, cv_raw) if cv_raw is not None else None
+        if cv is not None:
             src["person"] = cv
+            same_msg = cmsg == msg
             if gv is not None and cv != gv:
                 facts[n] = Fact(n, gv, Status.CONFLICT, src,
                                 "You confirmed a different value from the registry. e-Seva uses the registry "
                                 "(ES-3). Request a correction if the record is wrong.")
+            elif n in ambiguous and not same_msg:
+                facts[n] = Fact(n, None, Status.SELF_CONFLICT, src,
+                                f"You confirmed {cv} for an earlier version of your message, but the new message is "
+                                f"unclear ({ambiguous[n]}). Confirm it again for this message. Until then it is not used.")
             elif stated is not None and cv != stated and n not in corrections:
                 facts[n] = Fact(n, None, Status.SELF_CONFLICT, src,
                                 f"Your confirmation ({cv}) differs from your message ({stated}). If the confirmation is "
@@ -336,7 +381,7 @@ def reconcile(scheme: Scheme, statement: str, registry: Optional[dict],
             else:
                 facts[n] = Fact(n, gv if gv is not None else cv,
                                 Status.VERIFIED if gv is not None else Status.CONFIRMED, src,
-                                "Corrected by you." if (stated is not None and cv != stated) else "")
+                                "Corrected by you for this message." if (stated is not None and cv != stated) else "")
             continue
 
         if n in ambiguous and gv is None:

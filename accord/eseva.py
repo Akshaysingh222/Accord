@@ -15,10 +15,17 @@ import hashlib
 import json
 import os
 import random
+import re
 import sqlite3
+import copy
 import time
 from dataclasses import dataclass
 from typing import Any, Optional
+
+
+def valid_mobile(m: str) -> bool:
+    """Indian mobile numbers: 10 digits starting 6-9."""
+    return bool(re.fullmatch(r"[6-9]\d{9}", (m or "").strip()))
 
 
 class PortalDown(Exception):
@@ -74,7 +81,12 @@ class ESeva:
         self.db.row_factory = sqlite3.Row
         self.fail_rate = float(os.getenv("ESEVA_FAIL_RATE", "0")) if fail_rate is None else fail_rate
         self.rng = random.Random(seed)
+        self.registry = copy.deepcopy(REGISTRY)      # this instance's Document Registry (corrections apply here)
         self.db.executescript("""
+        CREATE TABLE IF NOT EXISTS registry_corrections(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, citizen_id TEXT,
+            field TEXT, old_value TEXT, new_value TEXT, note TEXT, operator TEXT, escalation_id INTEGER);
+        CREATE TABLE IF NOT EXISTS otp_limits(target TEXT PRIMARY KEY, fails INTEGER, sends INTEGER,
+            window_start REAL, locked_until REAL);
         CREATE TABLE IF NOT EXISTS otps(target TEXT PRIMARY KEY, code TEXT, expires REAL, tries INTEGER);
         CREATE TABLE IF NOT EXISTS escalations(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, citizen_id TEXT,
             scheme_id TEXT, reason TEXT, detail TEXT, status TEXT, resolution TEXT, resolved_by TEXT, resolved_at REAL);
@@ -83,6 +95,8 @@ class ESeva:
             facts TEXT, status TEXT, officer_note TEXT, created_at REAL, updated_at REAL);
         """)
         self.db.commit()
+        for r in self.db.execute("SELECT citizen_id, field, new_value FROM registry_corrections ORDER BY id"):
+            self._apply_correction(r["citizen_id"], r["field"], json.loads(r["new_value"]))
 
     # --- helpers ---
     def _maybe_fail(self, op: str):
@@ -95,8 +109,29 @@ class ESeva:
 
     # --- operations ---
     def registry_lookup(self, citizen_id: str) -> Optional[dict]:
-        rec = REGISTRY.get(citizen_id)
+        rec = self.registry.get(citizen_id)
         return None if rec is None else {"name": rec["name"], "facts": dict(rec["facts"])}
+
+    def _apply_correction(self, citizen_id: str, field: str, value: Any):
+        rec = self.registry.setdefault(citizen_id, {"name": "New applicant", "facts": {}})
+        rec["facts"][field] = value
+
+    def correct_record(self, citizen_id: str, field: str, value: Any, note: str, operator: str,
+                       escalation_id: Optional[int] = None):
+        """ES-3: an e-Seva operator corrects the Document Registry, with a reason. Logged; never silent."""
+        old = (self.registry.get(citizen_id) or {"facts": {}})["facts"].get(field)
+        self.db.execute("INSERT INTO registry_corrections(ts,citizen_id,field,old_value,new_value,note,operator,escalation_id)"
+                        " VALUES (?,?,?,?,?,?,?,?)", (time.time(), citizen_id, field, json.dumps(old), json.dumps(value),
+                                                      note, operator, escalation_id))
+        self.db.commit()
+        self._apply_correction(citizen_id, field, value)
+        return old
+
+    def corrections(self, citizen_id: Optional[str] = None) -> list[dict]:
+        q, a = "SELECT * FROM registry_corrections", ()
+        if citizen_id:
+            q, a = q + " WHERE citizen_id=?", (citizen_id,)
+        return [dict(r) for r in self.db.execute(q + " ORDER BY id DESC", a)]
 
     @staticmethod
     def idempotency_key(citizen_id: str, scheme_id: str) -> str:
@@ -167,34 +202,74 @@ class ESeva:
 
     # --- identity: one-time passwords to the mobile number on record (simulated SMS) ---
     def mobile_for(self, citizen_id: str) -> Optional[str]:
-        return REGISTRY.get(citizen_id, {}).get("mobile")
+        return self.registry.get(citizen_id, {}).get("mobile")
 
-    def send_otp(self, target: str) -> str:
-        """target = a registered citizen id, or a mobile number for a new applicant. Returns the code
-        (in real life it goes by SMS; the demo shows it on screen as a 'simulated SMS')."""
+    # Limits are per APPLICANT, not per code, so asking for a new code never resets the count.
+    MAX_FAILS = 5          # wrong codes per applicant per window, then locked
+    MAX_SENDS = 3          # codes per applicant per window
+    WINDOW = 15 * 60       # seconds
+    LOCK = 15 * 60
+
+    def _limits(self, applicant: str):
+        now = time.time()
+        r = self.db.execute("SELECT * FROM otp_limits WHERE target=?", (applicant,)).fetchone()
+        if not r or now - r["window_start"] > self.WINDOW and now >= (r["locked_until"] or 0):
+            self.db.execute("INSERT OR REPLACE INTO otp_limits VALUES (?,0,0,?,0)", (applicant, now))
+            self.db.commit()
+            r = self.db.execute("SELECT * FROM otp_limits WHERE target=?", (applicant,)).fetchone()
+        return r
+
+    def otp_locked(self, applicant: str) -> Optional[str]:
+        r = self._limits(applicant)
+        if (r["locked_until"] or 0) > time.time():
+            mins = int((r["locked_until"] - time.time()) // 60) + 1
+            return f"Too many wrong codes. Verification is locked for {mins} more minute(s)."
+        return None
+
+    def send_otp(self, applicant: str, mobile: str) -> tuple[Optional[str], str]:
+        """Send a code for `applicant` to `mobile`. Returns (code or None, message). The demo shows the code
+        on screen as a 'simulated SMS'; in real life it goes by SMS."""
+        lock = self.otp_locked(applicant)
+        if lock:
+            return None, lock
+        r = self._limits(applicant)
+        if r["sends"] >= self.MAX_SENDS:
+            return None, "Code limit reached (3 per 15 minutes). Use the last code you received, or try later."
         code = f"{self.rng.randint(0, 999999):06d}"
-        self.db.execute("INSERT OR REPLACE INTO otps VALUES (?,?,?,0)", (target, code, time.time() + 300))
+        self.db.execute("INSERT OR REPLACE INTO otps VALUES (?,?,?,0)", (applicant, code, time.time() + 300))
+        self.db.execute("UPDATE otp_limits SET sends=sends+1 WHERE target=?", (applicant,))
         self.db.commit()
-        return code
+        return code, f"Code sent ({self.MAX_SENDS - r['sends'] - 1} resend(s) left)."
 
-    def verify_otp(self, target: str, code: str) -> tuple[bool, str]:
-        r = self.db.execute("SELECT code, expires, tries FROM otps WHERE target=?", (target,)).fetchone()
+    def verify_otp(self, applicant: str, code: str) -> tuple[bool, str]:
+        lock = self.otp_locked(applicant)
+        if lock:
+            return False, lock
+        r = self.db.execute("SELECT code, expires FROM otps WHERE target=?", (applicant,)).fetchone()
         if not r:
-            return False, "No code was sent. Request a new one."
-        if r["tries"] >= 3:
-            return False, "Too many wrong attempts. Request a new code."
+            return False, "No code was sent. Request one."
         if time.time() > r["expires"]:
             return False, "The code has expired. Request a new one."
         if code.strip() != r["code"]:
-            self.db.execute("UPDATE otps SET tries=tries+1 WHERE target=?", (target,))
+            self.db.execute("UPDATE otp_limits SET fails=fails+1 WHERE target=?", (applicant,))
+            lim = self._limits(applicant)
+            left = self.MAX_FAILS - lim["fails"]
+            if left <= 0:
+                self.db.execute("UPDATE otp_limits SET locked_until=? WHERE target=?", (time.time() + self.LOCK, applicant))
+                self.db.execute("DELETE FROM otps WHERE target=?", (applicant,))
+                self.db.commit()
+                return False, "Too many wrong codes. Verification is locked for 15 minutes."
             self.db.commit()
-            return False, f"Wrong code ({2 - r['tries']} attempt(s) left)."
-        self.db.execute("DELETE FROM otps WHERE target=?", (target,))
+            return False, f"Wrong code. {left} attempt(s) left before a 15-minute lock."
+        self.db.execute("DELETE FROM otps WHERE target=?", (applicant,))
+        self.db.execute("UPDATE otp_limits SET fails=0 WHERE target=?", (applicant,))
         self.db.commit()
         return True, "Verified."
 
     # --- escalation queue: where "ask a human" actually goes ---
-    def escalate(self, citizen_id: str, scheme_id: str, reason: str, detail: str = "") -> int:
+    def escalate(self, citizen_id: str, scheme_id: str, reason: str, detail="") -> int:
+        if not isinstance(detail, str):
+            detail = json.dumps(detail, default=str)
         cur = self.db.execute("INSERT INTO escalations(ts,citizen_id,scheme_id,reason,detail,status) VALUES (?,?,?,?,?,'open')",
                               (time.time(), citizen_id, scheme_id, reason, detail))
         self.db.commit()
@@ -212,6 +287,7 @@ class ESeva:
         self.db.commit()
 
     def reset(self):
-        for tbl in ("applications", "escalations", "otps"):
+        for tbl in ("applications", "escalations", "otps", "otp_limits", "registry_corrections"):
             self.db.execute(f"DELETE FROM {tbl}")
         self.db.commit()
+        self.registry = copy.deepcopy(REGISTRY)

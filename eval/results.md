@@ -30,9 +30,11 @@
 - fixed: Attack 1: confirming facts one at a time used to reset the earlier ones, so new applicants could never file.
 - fixed: own bank account is read
 - fixed: 'System behaving correctly when wrong': Imran confirms age 40; registry says 63; registry wins, conflict shown.
+- fixed: Review 2, attack 1: confirmations made against an old message were silently reused after the message changed.
+- fixed: Review 2, attack 5: tickets lacked the message and the operator could not change the case.
 - fixed: turning 18 next month does not say one year
 - fixed: two incomes are not silently picked
 - fixed: Attack 4: Hinglish with number words used to extract nothing, silently.
-- **9/9** fixed
+- **11/11** fixed
 
-_Ran in 38.9s. Overall: PASS_
+_Ran in 40.7s. Overall: PASS_

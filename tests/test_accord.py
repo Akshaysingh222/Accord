@@ -1,10 +1,10 @@
 import os
 import tempfile
 
-from accord.agent import Accord, Actor
+from accord.agent import Accord, Actor, OPERATORS
 from accord.engine import Verdict, evaluate
-from accord.eseva import ESeva
-from accord.extract import Status, read_message
+from accord.eseva import ESeva, valid_mobile
+from accord.extract import Status, message_id, read_message
 from accord.flip import minimal_flip
 from accord.schemes import NSSC, NVS
 
@@ -13,7 +13,7 @@ ASHA = dict(applicant_type="fresh", course_mode="regular", institution_recognise
             last_exam_pct=None, attendance_pct=None)
 MEENA = Actor("citizen", "NV-1003", "NV-1003")
 NEW = Actor("citizen", "NV-9999", "NV-9999")
-OPERATOR = Actor("operator", "demo-operator")
+OPERATOR = Actor("operator", "op-anita")
 
 
 def agent(fail_rate=0.0, seed=0):
@@ -93,12 +93,39 @@ def test_flaky_portal_never_double_files_and_escalates_to_a_queue():
     assert not r["ok"] and ag.eseva.escalations("open")[0]["reason"] == "portal_unreachable"
 
 
-def test_otp_locks_after_three_wrong_codes():
+def test_otp_limits_are_per_applicant_and_resend_does_not_reset():
     es = agent().eseva
-    code = es.send_otp("NV-1003")
+    code, _ = es.send_otp("NV-1003", "9900112233")
+    wrong = "000000" if code != "000000" else "111111"
     for _ in range(3):
-        assert not es.verify_otp("NV-1003", "000000" if code != "000000" else "111111")[0]
-    assert not es.verify_otp("NV-1003", code)[0]
+        assert not es.verify_otp("NV-1003", wrong)[0]
+    code, _ = es.send_otp("NV-1003", "9900112233")           # resend: must NOT reset the failure count
+    for _ in range(2):
+        assert not es.verify_otp("NV-1003", wrong)[0]
+    assert es.otp_locked("NV-1003")                           # 5 wrong in total -> locked
+    assert not es.verify_otp("NV-1003", code)[0]              # even the right code is refused while locked
+    assert es.send_otp("NV-1003", "9900112233")[0] is None    # and no new codes
+
+
+def test_otp_resend_limit():
+    es = agent().eseva
+    for _ in range(3):
+        assert es.send_otp("NV-1001", "9876504321")[0] is not None
+    assert es.send_otp("NV-1001", "9876504321")[0] is None
+
+
+def test_operator_pin_locks_out():
+    ag = agent()
+    for _ in range(3):
+        assert ag.operator_sign_in("op-anita", "wrong")[0] is None
+    actor, msg = ag.operator_sign_in("op-anita", "navgarh")    # right PIN, but locked
+    assert actor is None and "locked" in msg
+    assert ag.operator_sign_in("op-farid", "navgarh")[0] is not None   # other operators unaffected
+    assert ag.operator_sign_in("nobody", "navgarh")[0] is None          # identities come from the roster
+
+
+def test_new_applicant_mobile_must_be_valid():
+    assert not valid_mobile("12345") and not valid_mobile("1234567890") and valid_mobile("9876543210")
 
 
 # ---------------- the judge's attacks ----------------
@@ -144,7 +171,8 @@ def test_attack_unreadable_message_is_reported_not_silent():
 
 def test_attack_hinglish_digits_are_read():
     r = read_message("Meri family ki income 3.5 lakh hai aur certificate pichle saal ka hai")
-    assert r.values == {"family_income": 350000, "income_certificate": "expired"}
+    assert r.values == {"family_income": 350000}
+    assert "income_certificate" in r.ambiguous     # "last year" may be 3 or 23 months ago: ask, don't guess
 
 
 def test_attack_except_negation_is_not_a_clean_no():
@@ -166,3 +194,44 @@ def test_attack_turning_18_next_month_does_not_say_one_year():
                  govt_employee=False)
     s = minimal_flip(NSSC, young).flips[0].changes[0].sentence(NSSC)
     assert "turn 18" in s and "year" not in s.split("→")[-1]
+
+
+def test_attack_stale_confirmations_do_not_override_a_new_message():
+    """Review 2, attack 1: confirmations made against an old message were silently reused after the message changed.
+    A 17-year-old with a possible government job got through all seven gates. Exact replay of that session."""
+    ag = agent()
+    msg_a = NEW_STMT                                             # "I'm 30, I earn 15,000 ..."
+    conf = {k: {"value": v, "msg": message_id(msg_a)} for k, v in
+            [("age", 25), ("monthly_income", 15000), ("workdays_12m", 120), ("has_bank_account", True),
+             ("is_resident", True), ("govt_employee", False)]}
+    corrections = {"age": message_id(msg_a)}                     # "I'm correcting what I wrote" ticked on message A
+    a = ag.assess("NV-9999", "nssc", msg_a, confirmations=conf, corrections=corrections, use_llm=False, actor=NEW)
+    assert a.facts["age"].status == Status.CONFIRMED and a.can_submit   # fine on the message it was made against
+
+    msg_b = ("I am 17. I'm NOT a government employee except I work part time at the PWD office. "
+             "I earn 30k a month but my wife says 12000. I have 120 days of registered work and my own bank account. "
+             "I live in Navgarh.")
+    b = ag.assess("NV-9999", "nssc", msg_b, confirmations=conf, corrections=corrections, use_llm=False, actor=NEW)
+    assert b.facts["age"].status == Status.SELF_CONFLICT             # old correction doesn't carry over: 17 vs 25
+    assert b.facts["monthly_income"].status == Status.SELF_CONFLICT  # new message unclear -> old 15,000 not used
+    assert b.facts["govt_employee"].status == Status.SELF_CONFLICT   # "except ... PWD" -> old "no" not used
+    assert not b.can_submit
+    assert not ag.submit(b, approved=True, actor=NEW)["ok"]
+
+
+def test_attack_ticket_is_actionable_and_operator_override_unblocks():
+    """Review 2, attack 5: tickets lacked the message and the operator could not change the case."""
+    ag = agent()
+    msg = "Certificate pichle saal bana tha. No other scholarship."
+    a = ag.assess("NV-1003", "nvs", msg, confirmations={"income_certificate": "expired"}, use_llm=False, actor=MEENA)
+    assert a.facts["income_certificate"].status == Status.CONFLICT and not a.can_submit
+    esc = ag.request_help(a, msg, "record_correction", MEENA)
+    import json as _j
+    detail = _j.loads(ag.eseva.escalations()[0]["detail"])
+    assert detail["message"] == msg and "Income certificate" in detail["unclear"] and detail["accord_read"]
+    assert not ag.override_fact("NV-1003", "income_certificate", "valid", "", OPERATOR)[0]   # note required
+    assert ag.override_fact("NV-1003", "income_certificate", "valid",
+                            "Saw certificate dated 12 Dec 2025 at the centre", OPERATOR, esc)[0]
+    b = ag.assess("NV-1003", "nvs", msg, confirmations={}, use_llm=False, actor=MEENA)
+    assert b.facts["income_certificate"].status == Status.VERIFIED and b.can_submit
+    assert not ag.resolve(esc, "", OPERATOR)[0] and ag.resolve(esc, "Corrected after checking", OPERATOR)[0]

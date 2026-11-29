@@ -6,7 +6,9 @@ Every action records WHO did it: an OTP-verified citizen, or a named e-Seva oper
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import sqlite3
 import time
 from dataclasses import dataclass, field
@@ -23,8 +25,9 @@ from accord.schemes import SCHEMES
 @dataclass(frozen=True)
 class Actor:
     kind: str                         # "citizen" | "operator" | "anonymous"
-    id: str = ""                      # citizen id or operator name
+    id: str = ""                      # citizen id or operator id (from the roster, never typed free-form)
     verified_for: Optional[str] = None  # citizen id whose OTP this session passed
+    verified_via: str = "registered"  # "registered" mobile on record, or "entered" by a new applicant
 
     @property
     def label(self) -> str:
@@ -33,6 +36,22 @@ class Actor:
         if self.kind == "operator":
             return f"operator:{self.id}"
         return "anonymous"
+
+
+
+def _h(pin: str) -> str:
+    return hashlib.sha256(("accord|" + pin).encode()).hexdigest()
+
+
+# Operator roster: identities come from here, not from a name someone types.
+# Demo credentials are documented in the README; set OPERATOR_PIN in the deployment's secrets to change them.
+OPERATORS = {
+    "op-anita": {"name": "Anita Kulkarni · e-Seva centre, Rampur", "pin": _h(os.getenv("OPERATOR_PIN", "navgarh"))},
+    "op-farid": {"name": "Farid Ansari · e-Seva centre, Navgarh city", "pin": _h(os.getenv("OPERATOR_PIN", "navgarh"))},
+}
+PIN_MAX_FAILS = 3        # per operator id
+PIN_GLOBAL_MAX = 8       # across all ids (stops spraying)
+PIN_LOCK = 10 * 60
 
 
 ANON = Actor("anonymous")
@@ -98,6 +117,41 @@ class Accord:
         self.db = sqlite3.connect(db_path, check_same_thread=False)
         self.audit = Audit(self.db)
 
+    # ---------- operator sign-in, with lockout ----------
+    def _get(self, k, default="0"):
+        r = self.db.execute("SELECT v FROM settings WHERE k=?", (k,)).fetchone()
+        return r[0] if r else default
+
+    def _set(self, k, v):
+        self.db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (k, str(v)))
+        self.db.commit()
+
+    def operator_sign_in(self, op_id: str, pin: str) -> tuple[Optional[Actor], str]:
+        now = time.time()
+        if float(self._get("pin_lock:*", "0")) > now:
+            return None, "Operator sign-in is locked after too many wrong PINs. Try again in a few minutes."
+        if float(self._get(f"pin_lock:{op_id}", "0")) > now:
+            return None, "This operator account is locked after too many wrong PINs. Try again in a few minutes."
+        op = OPERATORS.get(op_id)
+        if op and _h(pin) == op["pin"]:
+            self._set(f"pin_fails:{op_id}", 0)
+            self.audit.log("operator_sign_in", actor=f"operator:{op_id}")
+            return Actor("operator", op_id), f"Signed in as {op['name']}."
+        fails = int(self._get(f"pin_fails:{op_id}")) + 1
+        gfails = int(self._get("pin_fails:*")) + 1
+        self._set(f"pin_fails:{op_id}", fails)
+        self._set("pin_fails:*", gfails)
+        self.audit.log("operator_sign_in_failed", actor=f"operator:{op_id}", attempt=fails)
+        if fails >= PIN_MAX_FAILS:
+            self._set(f"pin_lock:{op_id}", now + PIN_LOCK)
+            self._set(f"pin_fails:{op_id}", 0)
+            return None, "Wrong PIN. This operator account is now locked for 10 minutes."
+        if gfails >= PIN_GLOBAL_MAX:
+            self._set("pin_lock:*", now + PIN_LOCK)
+            self._set("pin_fails:*", 0)
+            return None, "Wrong PIN. Operator sign-in is now locked for 10 minutes."
+        return None, f"Wrong PIN. {PIN_MAX_FAILS - fails} attempt(s) left before a 10-minute lock."
+
     # ---------- kill switch (operators only) ----------
     @property
     def paused(self) -> bool:
@@ -119,7 +173,11 @@ class Accord:
                corrections: Optional[set] = None, actor: Actor = ANON, log: bool = True) -> Assessment:
         scheme = SCHEMES[scheme_id]
         registry = self.eseva.registry_lookup(citizen_id)
-        facts, read = reconcile(scheme, statement, registry, confirmations, use_llm=use_llm, corrections=corrections)
+        overrides = {}
+        for c in reversed(self.eseva.corrections(citizen_id)):        # oldest first, newest wins
+            overrides[c["field"]] = {"value": json.loads(c["new_value"]), "operator": c["operator"], "note": c["note"]}
+        facts, read = reconcile(scheme, statement, registry, confirmations, use_llm=use_llm, corrections=corrections,
+                                overrides={k: v for k, v in overrides.items() if k in {f.name for f in scheme.fields}})
         report = minimal_flip(scheme, engine_facts(facts))
         gates = self._gates(citizen_id, scheme_id, facts, report, approved, actor)
         a = Assessment(citizen_id, scheme_id, facts, report, gates, read)
@@ -146,9 +204,11 @@ class Accord:
         live = self.eseva.find_live(citizen_id, scheme_id)
         label = lambda ns: ", ".join(scheme.field(n).label for n in ns)
         verified = actor.kind == "citizen" and actor.verified_for == citizen_id
+        how = ("by one-time code to the mobile on record" if actor.verified_via == "registered"
+               else "by one-time code to the mobile number they entered (new applicant, not on record)")
         return [
             Gate("G0 identity verified", verified,
-                 "Applicant verified by one-time code to their registered mobile." if verified
+                 f"Applicant verified {how}." if verified
                  else "Applicant has not verified their identity with a one-time code."),
             Gate("G1 not paused", not self.paused, "An operator has paused all actions." if self.paused else "Running."),
             Gate("G2 eligible", d.verdict == Verdict.ELIGIBLE, f"Verdict: {d.verdict.value.replace('_', ' ')}."),
@@ -198,17 +258,45 @@ class Accord:
                 "message": f"e-Seva is not responding. Nothing was filed (checked twice). Ticket #{esc} has been "
                            "placed in the e-Seva operator queue so a person follows up."}
 
-    def request_help(self, citizen_id: str, scheme_id: str, reason: str, detail: str, actor: Actor) -> int:
-        esc = self.eseva.escalate(citizen_id, scheme_id, reason, detail)
-        self.audit.log("escalated", citizen_id, actor=actor.label, scheme=scheme_id, escalation=esc, reason=reason)
+    def request_help(self, a: "Assessment", statement: str, reason: str, actor: Actor) -> int:
+        """A ticket the operator can act on: the original message, what Accord read, what it couldn't."""
+        scheme = SCHEMES[a.scheme_id]
+        detail = {
+            "summary": ("Conflicts on: " + ", ".join(scheme.field(n).label for n in a.conflicts)) if a.conflicts
+                       else "Applicant asked for help",
+            "message": statement,
+            "could_not_read": a.read.reading.unread,
+            "unclear": {scheme.field(k).label: v for k, v in a.read.reading.ambiguous.items()
+                        if k in {f.name for f in scheme.fields}},
+            "accord_read": {scheme.field(n).label: [None if f.value is None else f.value, f.status.value, f.note]
+                            for n, f in a.facts.items() if f.status.value != "missing" or f.sources},
+            "verdict": a.decision.verdict.value,
+            "conflict_fields": a.conflicts,
+        }
+        esc = self.eseva.escalate(a.citizen_id, a.scheme_id, reason, detail)
+        self.audit.log("escalated", a.citizen_id, actor=actor.label, scheme=a.scheme_id, escalation=esc, reason=reason)
         return esc
 
-    def resolve(self, esc_id: int, resolution: str, actor: Actor) -> bool:
+    def override_fact(self, citizen_id: str, field: str, value, note: str, actor: Actor,
+                      escalation_id: Optional[int] = None) -> tuple[bool, str]:
+        """Operator corrects the record after checking the document. Changes the case; logged with a reason."""
         if actor.kind != "operator":
-            return False
-        self.eseva.resolve_escalation(esc_id, resolution, actor.id)
-        self.audit.log("escalation_resolved", actor=actor.label, escalation=esc_id, resolution=resolution)
-        return True
+            return False, "Only an e-Seva operator can correct a record."
+        if not note.strip():
+            return False, "A note is required: say what document you checked."
+        old = self.eseva.correct_record(citizen_id, field, value, note.strip(), actor.id, escalation_id)
+        self.audit.log("record_corrected", citizen_id, actor=actor.label, field=field, old=old, new=value,
+                       note=note.strip(), escalation=escalation_id)
+        return True, f"Record updated: {field} {old!r} → {value!r}."
+
+    def resolve(self, esc_id: int, resolution: str, actor: Actor) -> tuple[bool, str]:
+        if actor.kind != "operator":
+            return False, "Only an e-Seva operator can resolve tickets."
+        if not resolution.strip():
+            return False, "Write a resolution note first: what did you do?"
+        self.eseva.resolve_escalation(esc_id, resolution.strip(), actor.id)
+        self.audit.log("escalation_resolved", actor=actor.label, escalation=esc_id, resolution=resolution.strip())
+        return True, f"Ticket #{esc_id} resolved."
 
     # ---------- recover ----------
     def withdraw(self, app_id: str, actor: Actor = ANON) -> dict:

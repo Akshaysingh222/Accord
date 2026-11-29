@@ -62,10 +62,16 @@ message ─► 2 independent readers ─► DISAGREEMENT GATE ─► reconcile w
                      AUDIT LOG of everything, with who did it (OTP-verified applicant or named operator)
 ```
 
-**Two roles.** *Applicant view*: check, confirm facts, verify identity by a one-time code (shown as a simulated SMS),
-file, withdraw. *Operator view* (PIN `navgarh` for the demo): kill switch, portal-failure simulation, end-of-day
-processing, and the **escalation queue**: portal failures, record-correction requests and unreadable messages land
-there and must be resolved with a note.
+**Two roles.**
+- **Applicant view**, in plain language with no gate codes or reader jargon: check eligibility, confirm details,
+  verify identity with a one-time code (shown on screen as a simulated SMS), submit and withdraw.
+- **e-Seva operator view**: pick an operator from the roster (demo PIN `navgarh`; 3 wrong PINs lock that account,
+  8 across all accounts lock sign-in). Operators get the kill switch, the portal-failure simulation, end-of-day
+  processing and the **operator queue**. Each ticket carries the applicant's own words, what Accord read and what it
+  couldn't. The operator can **correct the record** after checking a document. The note is mandatory, the change is
+  logged, and the case is re-decided immediately.
+
+**Each visitor gets a private sandbox** of the demo data, so one judge's filings, pauses or lockouts never affect another.
 
 **Where the LLM is used:** only to read free text, as one of two readers. It never decides eligibility and never acts.
 
@@ -84,9 +90,14 @@ there and must be resolved with a note.
 | Double filings with a portal that times out 50% of the time (300 runs) | **0** |
 | Messages that misreport what happened on the portal | **0** |
 
-### Adversarial cases from a judge's review (all now regression tests)
+### Documented failure: [the 17-year-old who passed every gate](docs/FAILURE_CASE_STUDY.md)
 
-A judge broke an earlier version. Every attack is now a test in `tests/test_accord.py::test_attack_*`, reported in `eval/results.md`:
+Our fix for one bug (merging confirmations) created a worse one: confirmations from an old message silently overrode
+a new one. The case study covers the bug, the root cause, the fix and the exact re-test.
+
+### Adversarial cases from two judge reviews (all now regression tests)
+
+Judges broke earlier versions twice. Every attack is now a test in `tests/test_accord.py::test_attack_*`, reported in `eval/results.md`:
 
 | Attack | Before | Now |
 |---|---|---|
@@ -101,6 +112,13 @@ A judge broke an earlier version. Every attack is now a test in `tests/test_acco
 | LLM toggle with no API key | looked on, did nothing | shown as **unavailable**; the facts table says which readers ran |
 | Gate panel after filing | stale | recomputed after every action; G5 shown as WAITING |
 | Anyone files/withdraws for anyone; pause on the citizen screen; escalations to nobody | | OTP identity gate (G0); operator-only controls behind a PIN; escalations go to an operator queue |
+| **Edit the message after confirming** (17-year-old, PWD job, two incomes) | all gates PASS using old confirmations | confirmations and corrections are tied to the message they were made against ([case study](docs/FAILURE_CASE_STUDY.md)) |
+| Ask for a new code after 3 wrong OTPs | counter reset, so guessing was unlimited | limits per applicant: 5 wrong codes, then a 15-min lock; max 3 codes per 15 min |
+| Wrong operator PINs | unlimited; operator name typed freely | roster of named operators; 3 wrong PINs lock that account |
+| New applicant OTP to "12345"; G0 claims "registered mobile" | | 10-digit check; G0 says "the mobile number they entered (not on record)" |
+| Ticket the operator can't act on | summary only; closing it changed nothing | ticket has the message, unread phrases, what Accord read; operator **corrects the record** and the case is re-decided |
+| "Certificate pichle saal bana tha" | read as expired | **unclear**: "last year" may be 3 or 23 months ago, so Accord asks (a year 2+ years back is still expired) |
+| Empty resolution note; typing jumps tabs; shared data; pickers hidden on mobile | | clear error; navigation stays put; per-visitor sandbox; pickers moved into the page |
 
 **"Behaving correctly when wrong":** Imran (registry age 63) confirms his age as 40. Accord does not believe him:
 the registry wins (ES-3), the fact is shown as a conflict, he stays not eligible, and he can raise a record-correction ticket.
