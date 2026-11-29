@@ -9,7 +9,7 @@ FIELDS = (
     Field("age", "Age (years)", Kind.INT, "How old are you (completed years)?",
           move=Move.UP_ONLY, effort=Effort.LOW, unit=" yrs", lo=0, hi=100,
           why_fixed="Age only goes up.",
-          how_to_change="You can apply once you turn {to} (in {delta} year(s))."),
+          how_to_change="You can apply once you turn {to}."),
     Field("workdays_12m", "Registered workdays (last 12 months)", Kind.INT,
           "How many days of registered work do you have with the Navgarh Labour Registry in the last 12 months?",
           move=Move.UP_ONLY, effort=Effort.MEDIUM, unit=" days", lo=0, hi=366,

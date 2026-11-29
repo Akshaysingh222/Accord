@@ -25,7 +25,8 @@ class Status(str, Enum):
     CONFIRMED = "confirmed"                  # person confirmed it explicitly in the UI
     STATED = "stated"                        # person said it, readers agree, not in registry
     NEEDS_CONFIRMATION = "needs_confirmation"  # the two readers disagreed -> ask
-    CONFLICT = "conflict"                    # statement disagrees with registry
+    CONFLICT = "conflict"                    # statement or confirmation disagrees with registry (registry used)
+    SELF_CONFLICT = "self_conflict"          # person's confirmation disagrees with their own message -> not used
     MISSING = "missing"
 
 
@@ -43,93 +44,185 @@ class Fact:
 
 # ---------------- regex reader ----------------
 
-_NUM = r"(\d[\d,]*(?:\.\d+)?)"
+_NUM = r"(\d+(?:,\d+)*(?:\.\d+)?)"
+_UNIT = r"(lakhs?|lacs?|lakh|l\b|k\b|thousand|hazaar|hazar|crore|cr\b)"
+# words that make a yes/no statement unreliable ("not a govt employee EXCEPT I work part-time at PWD")
+HEDGE = re.compile(r"\b(?:except|but|however|though|although|part[- ]?time|sometimes|maybe|not sure|i think|"
+                   r"lekin|magar|shayad)\b")
+NEG = r"(?:no|not|don'?t|do not|doesn'?t|without|nahi|nahin|nhi)"
 
 
 def _money(num: str, unit: Optional[str]) -> int:
     x = float(num.replace(",", ""))
     u = (unit or "").lower()
-    if u in ("lakh", "lakhs", "lac", "lacs", "l"):
+    if u.startswith("lakh") or u.startswith("lac") or u == "l":
         x *= 100_000
-    elif u in ("k", "thousand"):
+    elif u in ("k", "thousand", "hazaar", "hazar"):
         x *= 1_000
     elif u in ("crore", "cr"):
         x *= 10_000_000
     return int(round(x))
 
 
-def regex_extract(text: str) -> dict[str, Any]:
-    t = " " + text.lower().replace("rs.", "rs ").replace("₹", " rs ") + " "
-    out: dict[str, Any] = {}
+@dataclass
+class Reading:
+    """What the rule-based reader got out of a message, including what it could NOT use."""
+    values: dict[str, Any]
+    ambiguous: dict[str, str]      # field -> why we refused to pick a value
+    unread: list[str]              # numbers in the message we couldn't attach to any fact
 
-    m = re.search(r"\b(\d{1,3})\s*(?:years?|yrs?)[\s-]*old\b", t) or \
-        re.search(r"\bage(?:d)?\s*(?:is|:|of)?\s*(\d{1,3})\b", t) or \
-        re.search(r"\bi(?:'m| am)\s+(\d{1,3})\b(?!\s*(?:%|days|lakh|k\b|rs))", t)
-    if m:
-        out["age"] = int(m.group(1))
+    @property
+    def understood_anything(self) -> bool:
+        return bool(self.values or self.ambiguous)
 
-    for m in re.finditer(r"(monthly|per month|a month|annual|yearly|per year|a year|family|household)?[^.\d]{0,25}"
-                         r"(?:income(?!\s*certificate)|earn(?:s|ing)?|salary|make)[^.\d]{0,25}?(?:rs\s*)?" + _NUM +
-                         r"\s*(lakhs?|lacs?|l\b|k\b|thousand|crore|cr\b)?([^.]{0,20})", t):
-        pre, num, unit, post = m.group(1) or "", m.group(2), m.group(3), m.group(4) or ""
-        val = _money(num, unit.strip() if unit else None)
-        key = "monthly_income" if re.search(r"month", pre + post) else "family_income"
-        out.setdefault(key, val)   # first mention wins
 
-    m = re.search(r"(?:class\s*(?:xii|12)|12th|board)[^%\d]{0,30}" + _NUM + r"\s*%", t)
-    if m:
-        out["class12_pct"] = float(m.group(1).replace(",", ""))
-    m = re.search(r"attendance[^%\d]{0,25}" + _NUM + r"\s*%", t)
-    if m:
-        out["attendance_pct"] = float(m.group(1))
-    m = re.search(r"(?:last|previous)\s+(?:year'?s?\s+|annual\s+|semester\s+)*(?:exam|result)s?[^%\d]{0,25}" + _NUM + r"\s*%", t)
-    if m:
-        out["last_exam_pct"] = float(m.group(1))
-    m = re.search(r"\b(\d{1,3})\s*days?\s*(?:of\s*)?(?:registered\s*)?(?:work|labour|labor)", t)
-    if m:
-        out["workdays_12m"] = int(m.group(1))
-    m = re.search(r"(?:lived|living|domicile[d]?|staying|been)\s+(?:in\s+navgarh\s+)?(?:for\s+)?(\d{1,2})\s*years?", t)
-    if m:
-        out["domicile_years"] = int(m.group(1))
+def read_message(text: str) -> Reading:
+    t = " " + (text or "").lower().replace("rs.", "rs ").replace("₹", " rs ").replace("\n", ". ") + " "
+    vals: dict[str, list] = {}
+    amb: dict[str, str] = {}
+    used: list[tuple[int, int]] = []
+    bounds = [0] + [m.end() for m in re.finditer(r"[!?;]|\.(?!\d)", t)] + [len(t)]
 
-    if re.search(r"(?:no|don'?t have a|do not have a|without a?)\s*bank account", t):
-        out["has_bank_account"] = False
-    elif re.search(r"(?:have|has|got) a (?:\w+ )?bank account", t):
-        out["has_bank_account"] = True
+    def sentence(pos: int) -> str:
+        for a, b in zip(bounds, bounds[1:]):
+            if a <= pos < b:
+                return t[a:b]
+        return t
+
+    def put(fld, value, span, hedged_ok=True):
+        used.append(span)
+        if not hedged_ok and HEDGE.search(sentence(span[0])):
+            amb[fld] = f'"{sentence(span[0]).strip()}" is qualified (except/but/part-time…), so I won\'t read it as a clear yes or no'
+            return
+        vals.setdefault(fld, [])
+        if value not in vals[fld]:
+            vals[fld].append(value)
+
+    # ---- age (English + Hinglish) ----
+    for pat in (r"\b(\d{1,3})\s*(?:years?|yrs?)[\s-]*old\b", r"\bage(?:d)?\s*(?:is|:|of)?\s*(\d{1,3})\b",
+                r"\bi(?:'m| am)\s+(\d{1,3})\b(?!\s*(?:%|days?|lakh|k\b|rs|years? (?:in|of)))",
+                r"\b(?:umar|umr)\s*(?:hai\s*)?(\d{1,3})\b", r"\b(\d{1,3})\s*(?:saal|sal)\s*(?:ka|ki|ke)\s*(?:hoon|hu|hun|hai)"):
+        for m in re.finditer(pat, t):
+            put("age", int(m.group(1)), m.span())
+    for m in re.finditer(r"turning\s+\d{1,3}", t):       # "turning 18 next month" is about the future, not a 2nd age
+        used.append(m.span())
+
+    # ---- percentages / days / years ----
+    for m in re.finditer(r"(?:class\s*(?:xii|12)|12th|board)[^%\d]{0,30}" + _NUM + r"\s*%", t):
+        put("class12_pct", float(m.group(1).replace(",", "")), m.span())
+    for m in re.finditer(r"attendance[^%\d]{0,25}" + _NUM + r"\s*%", t):
+        put("attendance_pct", float(m.group(1)), m.span())
+    for m in re.finditer(r"(?:last|previous|pichle)\s+(?:year'?s?\s+|annual\s+|semester\s+|saal\s+(?:ka|ke)\s+)*"
+                         r"(?:exam|result|pariksha)s?[^%\d]{0,25}" + _NUM + r"\s*%", t):
+        put("last_exam_pct", float(m.group(1)), m.span())
+    for m in re.finditer(r"\b(\d{1,3})\s*(?:days?|din)\s*(?:of\s*|ka\s*|ki\s*)?(?:registered\s*)?(?:work|labour|labor|kaam)", t):
+        put("workdays_12m", int(m.group(1)), m.span())
+    for m in re.finditer(r"(?:lived|living|domicile[d]?|staying|stayed|been|reh(?:te|ta|ti|))\s+(?:in\s+navgarh\s+)?"
+                         r"(?:for\s+)?(\d{1,2})\s*(?:years?|saal)", t):
+        put("domicile_years", int(m.group(1)), m.span())
+    for m in re.finditer(r"(\d{1,2})\s*(?:years?|saal)\s*(?:se\s*)?navgarh", t):
+        put("domicile_years", int(m.group(1)), m.span())
+
+    # ---- income: every amount in an income sentence counts; two different amounts = ambiguous ----
+    seen_sentences = set()
+    for m in re.finditer(r"(?:income(?!\s*certificate)|earn(?:s|ing)?|salary|make|kamai|kamaai|aamdani|aay\b|tankhwah)", t):
+        s0 = next(a for a, b in zip(bounds, bounds[1:]) if a <= m.start() < b)
+        if s0 in seen_sentences:
+            continue
+        seen_sentences.add(s0)
+        s1 = next(b for a, b in zip(bounds, bounds[1:]) if a == s0)
+        sent = t[s0:s1]
+        monthly = bool(re.search(r"month|mahin|mahine|per month|monthly", sent))
+        fld = "monthly_income" if monthly else "family_income"
+        for mm in re.finditer(r"(?:rs\s*)?" + _NUM + r"\s*" + _UNIT + r"?", sent):
+            a, b = s0 + mm.start(), s0 + mm.end()
+            if any(u0 <= a < u1 for u0, u1 in used):
+                continue
+            tail = t[b:b + 8]
+            if re.match(r"\s*(?:%|days?|yrs?|years?|saal|din)", tail):
+                continue
+            if re.fullmatch(r"(?:19|20)\d\d", mm.group(1)) and not mm.group(2):   # a year, not money
+                continue
+            put(fld, _money(mm.group(1), mm.group(2)), (a, b))
+
+    # ---- yes/no facts (hedges make them ambiguous) ----
+    for m in re.finditer(NEG + r"\s+(?:\w+\s+){0,3}bank (?:account|khata)|bank (?:account|khata)\s+" + NEG, t):
+        put("has_bank_account", False, m.span(), hedged_ok=False)
+    for m in re.finditer(r"(?:have|has|got|having|with|and|opened|also)\s+(?:a|an|my|my own|own|a\s+\w+)?\s*(?:own\s+)?bank account|"
+                         r"bank account (?:in my (?:own )?name|hai)|own bank account", t):
+        if not re.search(NEG + r"\s+(?:\w+\s+){0,3}$", t[max(0, m.start() - 30):m.start()]):
+            put("has_bank_account", True, m.span(), hedged_ok=False)
 
     if re.search(r"\b(?:distance|correspondence|open university)\b", t):
-        out["course_mode"] = "distance" if "correspondence" not in t else "correspondence"
+        put("course_mode", "correspondence" if "correspondence" in t else "distance", (0, 0))
     elif re.search(r"\bregular (?:course|college|student|degree|b\.?\w+)", t):
-        out["course_mode"] = "regular"
+        put("course_mode", "regular", (0, 0))
 
-    if re.search(r"\b(?:no|not getting any|not receiving any|don'?t get any) (?:other )?scholarships?", t):
-        out["other_scholarship"] = False
-    elif re.search(r"(?:get|getting|receive|receiving|have|already)\s+(?:a |an )?(?:other |another |state )?"
-                   r"(?:scholarship|fee waiver|fee reimbursement)", t):
-        out["other_scholarship"] = True
+    for m in re.finditer(r"\b(?:no|not getting any|not receiving any|don'?t get any)\s+(?:other\s+)?scholarships?", t):
+        put("other_scholarship", False, m.span(), hedged_ok=False)
+    for m in re.finditer(r"(?:get|getting|receive|receiving|have|already)\s+(?:a |an )?(?:other |another |state )?"
+                         r"(?:scholarship|fee waiver|fee reimbursement)", t):
+        put("other_scholarship", True, m.span(), hedged_ok=False)
 
-    if re.search(r"(?:no|don'?t have an?|do not have an?)\s*income certificate", t):
-        out["income_certificate"] = "none"
-    elif re.search(r"income certificate[^.]{0,40}(?:expired|old|last year|20(?:1\d|2[0-4]))|"
-                   r"(?:expired|old) income certificate", t):
-        out["income_certificate"] = "expired"
-    elif re.search(r"income certificate[^.]{0,40}(?:new|valid|this year|recent|fresh)|"
-                   r"(?:new|valid|recent|fresh) income certificate", t):
-        out["income_certificate"] = "valid"
+    cert = r"(?:income certificate|(?:aay )?praman patra|certificate)"
+    m = re.search(NEG + r"\s+(?:\w+\s+){0,3}income certificate|income certificate\s+" + NEG, t)
+    if m:
+        put("income_certificate", "none", m.span())
+    else:
+        m = (re.search(cert + r"[^.]{0,40}(?:expired|old|purana|last year|pichle saal|20(?:1\d|2[0-4]))", t)
+             or re.search(r"(?:expired|old|purana) " + cert, t))
+        if m:
+            put("income_certificate", "expired", m.span())
+        else:
+            m = (re.search(cert + r"[^.]{0,40}(?:new|valid|this year|recent|fresh|is saal)", t)
+                 or re.search(r"(?:new|valid|recent|fresh) " + cert, t))
+            if m:
+                put("income_certificate", "valid", m.span())
 
-    if re.search(r"(?:not a|no) government (?:employee|job)", t):
-        out["govt_employee"] = False
-    elif re.search(r"government (?:employee|job|servant)", t):
-        out["govt_employee"] = True
+    for m in re.finditer(r"(?:not a|no|not)\s+(?:a\s+)?(?:government|govt|sarkari)\s+(?:employee|job|naukri|servant)|"
+                         r"(?:government|govt|sarkari)\s+(?:employee|job|naukri)\s+(?:nahi|nahin|nhi)", t):
+        put("govt_employee", False, m.span(), hedged_ok=False)
+    for m in re.finditer(r"(?:government|govt|sarkari)\s+(?:employee|job|servant|naukri)|\b(?:pwd|psu)\b", t):
+        if not any(u0 <= m.start() < u1 for u0, u1 in used):
+            put("govt_employee", True, m.span(), hedged_ok=False)
 
     if re.search(r"\brenew(?:al|ing)?\b", t):
-        out["applicant_type"] = "renewal"
-    elif re.search(r"\b(?:first time|fresh|new application|applying for the first)\b", t):
-        out["applicant_type"] = "fresh"
+        put("applicant_type", "renewal", (0, 0))
+    elif re.search(r"\b(?:first time|fresh|new application|applying for the first|pehli baar)\b", t):
+        put("applicant_type", "fresh", (0, 0))
+    m = re.search(r"(?:live|living|lived|resident|stay|staying|stayed|rehta|rehti|rehte)\s+(?:\w+\s+)?(?:in\s+)?navgarh|"
+                  r"navgarh\s+(?:mein|me)\s+(?:rehta|rehti|rehte)", t)
+    if m:
+        put("is_resident", True, m.span())
 
-    if re.search(r"(?:live|living|lived|resident|stay|staying|stayed) (?:\w+ )?(?:in )?navgarh", t):
-        out["is_resident"] = True
-    return out
+    out: dict[str, Any] = {}
+    for fld, vs in vals.items():
+        if fld in amb:
+            continue
+        if len(vs) > 1:
+            amb[fld] = "your message mentions " + " and ".join(str(v) for v in vs) + ", so I won't pick one"
+        else:
+            out[fld] = vs[0]
+
+    unread = []
+    for m in re.finditer(r"\d+(?:,\d+)*(?:\.\d+)?(?:\s*(?:lakhs?|lacs?|k\b|thousand|%))?", t):
+        if any(u0 <= m.start() < u1 for u0, u1 in used):
+            continue
+        before = t[max(0, m.start() - 8):m.start()]
+        if re.search(r"(?:class\s*|xii|bsc|b\.?com|ba)\s*$", before) or re.match(r"12th", t[m.start():m.start() + 4]):
+            continue
+        if re.fullmatch(r"(?:19|20)\d\d", m.group(0)):
+            continue
+        unread.append(m.group(0).strip())
+    for m in re.finditer(r"\b(?:ek|do|teen|char|chaar|paanch|saade|sadhe|dedh|dhai|one|two|three|four|five|six|"
+                         r"seven|eight|nine|ten|twenty|thirty|fifty)\b[\w\s]{0,12}?\b(?:lakh|lac|hazaar|hazar|thousand|"
+                         r"saal|years?|din|days?)\b", t):
+        unread.append(m.group(0).strip())     # numbers written as words: we don't guess them
+    return Reading(out, amb, unread)
+
+
+def regex_extract(text: str) -> dict[str, Any]:
+    return read_message(text).values
 
 
 # ---------------- LLM reader (optional) ----------------
@@ -181,12 +274,40 @@ def validate(f: Field, v: Any) -> Optional[Any]:
         return None
 
 
+@dataclass
+class ReadReport:
+    """How well we understood the message. Shown to the person so a failed read is never silent."""
+    reading: Reading
+    llm_available: bool
+    llm_used: bool
+    llm_failed: bool
+
+    def problems(self, statement: str) -> list[str]:
+        out = []
+        if statement.strip() and not self.reading.understood_anything and not self.llm_used:
+            out.append("I couldn't understand your message, so nothing from it was used. "
+                       "The rule-based reader only understands simple English and some Hinglish. "
+                       "Please fill in the facts below, or ask an e-Seva operator for help.")
+        if self.reading.unread:
+            out.append("I saw " + ", ".join(f'"{u}"' for u in self.reading.unread[:5]) +
+                       " but couldn't tell what it refers to, so I didn't use it.")
+        if self.llm_failed:
+            out.append("The LLM reader didn't respond, so only the rule-based reader was used.")
+        return out
+
+
 def reconcile(scheme: Scheme, statement: str, registry: Optional[dict],
-              confirmations: Optional[dict] = None, use_llm: bool = True) -> dict[str, Fact]:
-    regex = regex_extract(statement or "")
-    llm = llm_extract(statement, list(scheme.fields)) if (use_llm and statement) else None
+              confirmations: Optional[dict] = None, use_llm: bool = True,
+              corrections: Optional[set] = None) -> tuple[dict[str, Fact], ReadReport]:
+    reading = read_message(statement or "")
+    regex, ambiguous = reading.values, reading.ambiguous
+    llm_available = bool(os.getenv("ANTHROPIC_API_KEY")) and os.getenv("ACCORD_LLM", "on") != "off"
+    llm = llm_extract(statement, list(scheme.fields)) if (use_llm and llm_available and statement) else None
+    report = ReadReport(reading, llm_available, llm is not None,
+                        bool(use_llm and llm_available and statement and llm is None))
     reg = (registry or {}).get("facts", {})
     confirmations = confirmations or {}
+    corrections = corrections or set()
     facts: dict[str, Fact] = {}
 
     for f in scheme.fields:
@@ -198,6 +319,8 @@ def reconcile(scheme: Scheme, statement: str, registry: Optional[dict],
         if rv is not None: src["regex"] = rv
         if lv is not None: src["llm"] = lv
         if gv is not None: src["registry"] = gv
+        stated_vals = {v for k, v in src.items() if k in ("regex", "llm")}
+        stated = next(iter(stated_vals)) if len(stated_vals) == 1 and n not in ambiguous else None
 
         if n in confirmations and validate(f, confirmations[n]) is not None:
             cv = validate(f, confirmations[n])
@@ -205,32 +328,40 @@ def reconcile(scheme: Scheme, statement: str, registry: Optional[dict],
             if gv is not None and cv != gv:
                 facts[n] = Fact(n, gv, Status.CONFLICT, src,
                                 "You confirmed a different value from the registry. e-Seva uses the registry "
-                                "(ES-3), so get the record corrected at an e-Seva centre.")
+                                "(ES-3). Request a correction if the record is wrong.")
+            elif stated is not None and cv != stated and n not in corrections:
+                facts[n] = Fact(n, None, Status.SELF_CONFLICT, src,
+                                f"Your confirmation ({cv}) differs from your message ({stated}). If the confirmation is "
+                                "right, tick “I'm correcting what I wrote”. Until then this fact is not used.")
             else:
                 facts[n] = Fact(n, gv if gv is not None else cv,
-                                Status.VERIFIED if gv is not None else Status.CONFIRMED, src)
+                                Status.VERIFIED if gv is not None else Status.CONFIRMED, src,
+                                "Corrected by you." if (stated is not None and cv != stated) else "")
             continue
 
-        stated_vals = {v for k, v in src.items() if k in ("regex", "llm")}
+        if n in ambiguous and gv is None:
+            facts[n] = Fact(n, None, Status.NEEDS_CONFIRMATION, src, "Unclear: " + ambiguous[n] + ". Please confirm.")
+            continue
         if len(stated_vals) > 1:
             facts[n] = Fact(n, None, Status.NEEDS_CONFIRMATION, src,
                             "Our two readers understood your message differently. Please confirm.")
             continue
-        stated = next(iter(stated_vals)) if stated_vals else None
 
         if gv is not None:
             if stated is not None and stated != gv:
                 facts[n] = Fact(n, gv, Status.CONFLICT, src,
                                 "What you said differs from the Document Registry. e-Seva goes by the "
-                                "registry (ES-3). Get it corrected at an e-Seva centre if it is wrong.")
+                                "registry (ES-3). Request a correction if the record is wrong.")
             else:
-                facts[n] = Fact(n, gv, Status.VERIFIED, src)
+                facts[n] = Fact(n, gv, Status.VERIFIED, src,
+                                ("Your message was unclear here (" + ambiguous[n] + "); the registry value is used.")
+                                if n in ambiguous else "")
         elif stated is not None:
             facts[n] = Fact(n, stated, Status.STATED, src,
-                            "From your message only (not in the registry). Please confirm before we submit.")
+                            "From your message only (not in the registry). Please confirm before filing.")
         else:
             facts[n] = Fact(n, None, Status.MISSING, src)
-    return facts
+    return facts, report
 
 
 def engine_facts(facts: dict[str, Fact]) -> dict[str, Any]:

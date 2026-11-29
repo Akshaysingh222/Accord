@@ -32,25 +32,25 @@ class PortalRefused(Exception):
 # ---------- seed data: the Document Registry (fictional citizens) ----------
 
 REGISTRY: dict[str, dict[str, Any]] = {
-    "NV-1001": {"name": "Asha Verma", "facts": {
+    "NV-1001": {"mobile": "9876504321", "name": "Asha Verma", "facts": {
         "applicant_type": "fresh", "course_mode": "regular", "institution_recognised": True,
         "domicile_years": 6, "class12_pct": 88.4, "family_income": 308000, "income_certificate": "expired",
         "is_resident": True, "age": 19}},
-    "NV-1002": {"name": "Ravi Kumar", "facts": {
+    "NV-1002": {"mobile": "9812207788", "name": "Ravi Kumar", "facts": {
         "is_resident": True, "age": 34, "workdays_12m": 78, "monthly_income": 14500,
         "has_bank_account": False, "govt_employee": False}},
-    "NV-1003": {"name": "Meena Das", "facts": {
+    "NV-1003": {"mobile": "9900112233", "name": "Meena Das", "facts": {
         "applicant_type": "fresh", "course_mode": "regular", "institution_recognised": True,
         "other_scholarship": False, "domicile_years": 12, "class12_pct": 91.0, "family_income": 240000,
         "income_certificate": "valid", "is_resident": True, "age": 18}},
-    "NV-1004": {"name": "Imran Shaikh", "facts": {
+    "NV-1004": {"mobile": "9822334455", "name": "Imran Shaikh", "facts": {
         "is_resident": True, "age": 63, "workdays_12m": 150, "monthly_income": 12000,
         "has_bank_account": True, "govt_employee": False}},
-    "NV-1005": {"name": "Kavya Rao", "facts": {
+    "NV-1005": {"mobile": "9933445566", "name": "Kavya Rao", "facts": {
         "applicant_type": "renewal", "course_mode": "regular", "institution_recognised": True,
         "other_scholarship": False, "domicile_years": 4, "last_exam_pct": 64.0, "attendance_pct": 71.5,
         "is_resident": True, "age": 20}},
-    "NV-1006": {"name": "Suresh Patil", "facts": {
+    "NV-1006": {"mobile": "9844556677", "name": "Suresh Patil", "facts": {
         # govt_employee deliberately missing from the registry -> Accord must ask, not guess
         "is_resident": True, "age": 41, "workdays_12m": 130, "monthly_income": 26500,
         "has_bank_account": True}},
@@ -75,6 +75,9 @@ class ESeva:
         self.fail_rate = float(os.getenv("ESEVA_FAIL_RATE", "0")) if fail_rate is None else fail_rate
         self.rng = random.Random(seed)
         self.db.executescript("""
+        CREATE TABLE IF NOT EXISTS otps(target TEXT PRIMARY KEY, code TEXT, expires REAL, tries INTEGER);
+        CREATE TABLE IF NOT EXISTS escalations(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, citizen_id TEXT,
+            scheme_id TEXT, reason TEXT, detail TEXT, status TEXT, resolution TEXT, resolved_by TEXT, resolved_at REAL);
         CREATE TABLE IF NOT EXISTS applications(
             app_id TEXT PRIMARY KEY, idem_key TEXT UNIQUE, citizen_id TEXT, scheme_id TEXT,
             facts TEXT, status TEXT, officer_note TEXT, created_at REAL, updated_at REAL);
@@ -162,6 +165,53 @@ class ESeva:
         self.db.commit()
         return [self.status(a) for a in out]
 
+    # --- identity: one-time passwords to the mobile number on record (simulated SMS) ---
+    def mobile_for(self, citizen_id: str) -> Optional[str]:
+        return REGISTRY.get(citizen_id, {}).get("mobile")
+
+    def send_otp(self, target: str) -> str:
+        """target = a registered citizen id, or a mobile number for a new applicant. Returns the code
+        (in real life it goes by SMS; the demo shows it on screen as a 'simulated SMS')."""
+        code = f"{self.rng.randint(0, 999999):06d}"
+        self.db.execute("INSERT OR REPLACE INTO otps VALUES (?,?,?,0)", (target, code, time.time() + 300))
+        self.db.commit()
+        return code
+
+    def verify_otp(self, target: str, code: str) -> tuple[bool, str]:
+        r = self.db.execute("SELECT code, expires, tries FROM otps WHERE target=?", (target,)).fetchone()
+        if not r:
+            return False, "No code was sent. Request a new one."
+        if r["tries"] >= 3:
+            return False, "Too many wrong attempts. Request a new code."
+        if time.time() > r["expires"]:
+            return False, "The code has expired. Request a new one."
+        if code.strip() != r["code"]:
+            self.db.execute("UPDATE otps SET tries=tries+1 WHERE target=?", (target,))
+            self.db.commit()
+            return False, f"Wrong code ({2 - r['tries']} attempt(s) left)."
+        self.db.execute("DELETE FROM otps WHERE target=?", (target,))
+        self.db.commit()
+        return True, "Verified."
+
+    # --- escalation queue: where "ask a human" actually goes ---
+    def escalate(self, citizen_id: str, scheme_id: str, reason: str, detail: str = "") -> int:
+        cur = self.db.execute("INSERT INTO escalations(ts,citizen_id,scheme_id,reason,detail,status) VALUES (?,?,?,?,?,'open')",
+                              (time.time(), citizen_id, scheme_id, reason, detail))
+        self.db.commit()
+        return cur.lastrowid
+
+    def escalations(self, status: Optional[str] = None) -> list[dict]:
+        q, a = "SELECT * FROM escalations", ()
+        if status:
+            q, a = q + " WHERE status=?", (status,)
+        return [dict(r) for r in self.db.execute(q + " ORDER BY id DESC", a)]
+
+    def resolve_escalation(self, esc_id: int, resolution: str, operator: str):
+        self.db.execute("UPDATE escalations SET status='resolved', resolution=?, resolved_by=?, resolved_at=? WHERE id=?",
+                        (resolution, operator, time.time(), esc_id))
+        self.db.commit()
+
     def reset(self):
-        self.db.execute("DELETE FROM applications")
+        for tbl in ("applications", "escalations", "otps"):
+            self.db.execute(f"DELETE FROM {tbl}")
         self.db.commit()

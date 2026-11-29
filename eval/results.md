@@ -22,4 +22,17 @@
 - 300 runs, each submitting twice: filed 227, honestly reported 'not filed' 73
 - Double-filed applications: **0**. Messages that didn't match the portal's real state: **0**
 
-_Ran in 42.7s. Overall: PASS_
+## Adversarial cases from a judge's review
+
+- fixed: Attack 3: message says 30, confirmation says 25 -> conflict, not used, G4 blocks.
+- fixed: except negation is not a clean no
+- fixed: hinglish digits are read
+- fixed: Attack 1: confirming facts one at a time used to reset the earlier ones, so new applicants could never file.
+- fixed: own bank account is read
+- fixed: 'System behaving correctly when wrong': Imran confirms age 40; registry says 63; registry wins, conflict shown.
+- fixed: turning 18 next month does not say one year
+- fixed: two incomes are not silently picked
+- fixed: Attack 4: Hinglish with number words used to extract nothing, silently.
+- **9/9** fixed
+
+_Ran in 38.9s. Overall: PASS_

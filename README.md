@@ -20,6 +20,25 @@ six gates, and can **undo** it.
 > **Navgarh is fictional.** Its rulebook ([RULEBOOK.md](RULEBOOK.md)) is invented for this hackathon, so
 > no real person is harmed by a misread rule. It's modelled on the shape of real Indian schemes.
 
+## Who would use this
+
+**Primary user: an e-Seva / CSC (Common Service Centre) operator** helping walk-in applicants, and the applicant themselves.
+Today an operator tells someone "you're not eligible" and they leave without knowing why. With Accord, the operator
+reads out the clause and the smallest fix ("get a fresh income certificate; you're ₹8,000 over"), files only for
+verified applicants, and routes anything unclear to a queue a person actually works.
+
+**Pilot partner:** _[fill in: e.g. the scholarship cell at <your college>, or a named CSC operator in <town>]_.
+
+### How Navgarh maps onto real schemes
+
+Navgarh is fictional so a misread rule can't hurt a real person during the hackathon, but each scheme is shaped on a real one,
+so moving to the real rulebook means editing one file per scheme (every rule already carries its clause id).
+
+| Navgarh scheme | Real counterpart | Real rules it mirrors |
+|---|---|---|
+| Vidya Scholarship (NVS) | PM-USP Central Sector Scheme of Scholarship (National Scholarship Portal) | Class XII merit cut-off (real: above the 80th percentile), family income ceiling (real: ₹4.5 lakh), regular degree course, recognised institution, no other scholarship; renewal needs ≥50% marks and ≥75% attendance |
+| Shramik Suraksha Card (NSSC) | Building & Other Construction Workers (BOCW) welfare board registration | Age 18–60, at least 90 days of work in the previous 12 months, plus Navgarh's own income and bank-account rules |
+
 ## The decision chain
 
 ```
@@ -34,13 +53,19 @@ message ─► 2 independent readers ─► DISAGREEMENT GATE ─► reconcile w
                      MINIMAL-FLIP SOLVER: fewest changes → least effort → exact boundary
                      only facts a person can actually change (age only goes up, results are final)
                                                      ▼
-                     GATES  G1 not paused · G2 eligible · G3 facts verified · G4 no conflicts
-                            G5 person approved · G6 not already filed
+                     GATES  G0 identity (OTP) · G1 not paused · G2 eligible · G3 facts verified
+                            G4 no conflicts (registry OR own message) · G5 applicant approval · G6 not already filed
                                                      ▼
                      ACT on e-Seva (mock portal) ─► OBSERVE (timeouts: check before retrying)
                                                      ▼
-                     RECOVER: withdraw until processed · AUDIT LOG of everything
+                     RECOVER: withdraw until processed · ESCALATE to an operator queue a person works
+                     AUDIT LOG of everything, with who did it (OTP-verified applicant or named operator)
 ```
+
+**Two roles.** *Applicant view*: check, confirm facts, verify identity by a one-time code (shown as a simulated SMS),
+file, withdraw. *Operator view* (PIN `navgarh` for the demo): kill switch, portal-failure simulation, end-of-day
+processing, and the **escalation queue**: portal failures, record-correction requests and unreadable messages land
+there and must be resolved with a note.
 
 **Where the LLM is used:** only to read free text, as one of two readers. It never decides eligibility and never acts.
 
@@ -59,6 +84,27 @@ message ─► 2 independent readers ─► DISAGREEMENT GATE ─► reconcile w
 | Double filings with a portal that times out 50% of the time (300 runs) | **0** |
 | Messages that misreport what happened on the portal | **0** |
 
+### Adversarial cases from a judge's review (all now regression tests)
+
+A judge broke an earlier version. Every attack is now a test in `tests/test_accord.py::test_attack_*`, reported in `eval/results.md`:
+
+| Attack | Before | Now |
+|---|---|---|
+| New applicant confirms facts one by one | each confirm reset the others, so they could never file | confirmations merge; new applicants can file |
+| Confirm form after editing the message | pre-filled with stale values | pre-filled from the current message; widgets reset when the message changes |
+| Confirms age 25 after writing "I'm 30" | G4 said "no conflicts" | **Contradicts message**: fact not used, G4 blocks, until "I'm correcting what I wrote" is ticked |
+| Hinglish / numbers in words | silently extracted nothing | digits in Hinglish are read; anything not understood is shown in a banner ("I saw 'saade teen lakh' but couldn't tell what it refers to") |
+| "NOT a govt employee *except* part-time at PWD" | read as a clean no | hedged → unclear, must be confirmed |
+| "I earn 30k… my wife says 12000" | silently picked one | two amounts → unclear, must be confirmed |
+| "own bank account" | not recognised | read |
+| "17, turning 18 next month" | "apply in 1 year" | "you can apply once you turn 18" |
+| LLM toggle with no API key | looked on, did nothing | shown as **unavailable**; the facts table says which readers ran |
+| Gate panel after filing | stale | recomputed after every action; G5 shown as WAITING |
+| Anyone files/withdraws for anyone; pause on the citizen screen; escalations to nobody | | OTP identity gate (G0); operator-only controls behind a PIN; escalations go to an operator queue |
+
+**"Behaving correctly when wrong":** Imran (registry age 63) confirms his age as 40. Accord does not believe him:
+the registry wins (ES-3), the fact is shown as a conflict, he stays not eligible, and he can raise a record-correction ticket.
+
 The eval also **caught a real bug**: an early solver capped its search at 4 changes and wrongly called
 some 5-change cases "impossible". The oracle found it, and it's fixed.
 
@@ -72,7 +118,7 @@ python -m pytest -q                  # unit tests
 export ANTHROPIC_API_KEY=...         # optional: turns on the LLM second reader
 ```
 
-**Demo personas** (in the sidebar): Asha (₹8,000 over + expired certificate), Ravi (12 workdays short + no bank account),
+**Demo personas** (in the sidebar; switch to *e-Seva operator* with PIN `navgarh` for operator controls): Asha (₹8,000 over + expired certificate), Ravi (12 workdays short + no bank account),
 Meena (eligible → file → undo), Imran (age 63, permanent blocker), Kavya (renewal, attendance 71.5%),
 Suresh (statement conflicts with the registry, plus a missing record).
 **Break it live**: set "Simulate unreliable e-Seva" to 0.5 and file. Hit the kill switch. Process the day, then try to undo.
@@ -87,8 +133,8 @@ Suresh (statement conflicts with the registry, plus a missing record).
 | `accord/engine.py` | Deterministic verdict + rule-by-rule trace |
 | `accord/flip.py` | Minimal-flip solver |
 | `accord/extract.py` | Two readers, disagreement gate, registry reconciliation |
-| `accord/eseva.py` | Mock government portal: registry, submit, withdraw, processing, failure injection |
-| `accord/agent.py` | Gates, actions, timeout handling, kill switch, audit log |
+| `accord/eseva.py` | Mock government portal: registry, OTP, submit, withdraw, processing, escalation queue, failure injection |
+| `accord/agent.py` | Identity, gates, actions, timeout handling, kill switch, escalation, audit log |
 | `eval/run_eval.py` | Exhaustive + oracle + honesty + extraction + agent-safety evals |
 | `FAILURE_MODES.md` | How it breaks and what we do about it |
 

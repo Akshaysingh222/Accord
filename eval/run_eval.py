@@ -223,17 +223,18 @@ def check_extraction():
 
 # ---------- agent safety under a flaky portal ----------
 def check_agent(runs=300):
-    from accord.agent import Accord
+    from accord.agent import Accord, Actor
     from accord.eseva import ESeva
+    meena = Actor("citizen", "NV-1003", "NV-1003")
     tmp = tempfile.mkdtemp()
     bad_double = bad_message = filed = honest_fail = 0
     for seed in range(runs):
         es = ESeva(os.path.join(tmp, f"es{seed}.db"), fail_rate=0.5, seed=seed)
         ag = Accord(es, os.path.join(tmp, f"ac{seed}.db"))
-        a = ag.assess("NV-1003", "nvs", "", use_llm=False)
-        r = ag.submit(a, approved=True)
-        a2 = ag.assess("NV-1003", "nvs", "", use_llm=False)   # person clicks submit again
-        r2 = ag.submit(a2, approved=True)
+        a = ag.assess("NV-1003", "nvs", "", use_llm=False, actor=meena)
+        r = ag.submit(a, approved=True, actor=meena)
+        a2 = ag.assess("NV-1003", "nvs", "", use_llm=False, actor=meena)   # person clicks submit again
+        r2 = ag.submit(a2, approved=True, actor=meena)
         live = [x for x in es.list("NV-1003") if x.status != "withdrawn"]
         if len(live) > 1:
             bad_double += 1
@@ -285,6 +286,22 @@ def main():
               f"- {a['runs']} runs, each submitting twice: filed {a['filed']}, honestly reported 'not filed' {a['reported_not_filed']}",
               f"- Double-filed applications: **{a['double_filed']}**. Messages that didn't match the portal's real state: **{a['message_mismatch']}**", ""]
     ok &= a["double_filed"] == 0 and a["message_mismatch"] == 0
+    # adversarial cases a judge used to break an earlier version (tests/test_accord.py::test_attack_*)
+    import inspect
+    from tests import test_accord as T
+    attacks = [(n, f) for n, f in inspect.getmembers(T, inspect.isfunction) if n.startswith("test_attack_")]
+    lines += ["## Adversarial cases from a judge's review", ""]
+    passed = 0
+    for n, f in attacks:
+        try:
+            f(); res = "fixed"; passed += 1
+        except AssertionError as e:
+            res = f"STILL BROKEN {e}"
+        doc = (f.__doc__ or n.replace("test_attack_", "").replace("_", " ")).strip().splitlines()[0]
+        lines.append(f"- {res}: {doc}")
+    lines.append(f"- **{passed}/{len(attacks)}** fixed")
+    lines.append("")
+    ok &= passed == len(attacks)
     lines.append(f"_Ran in {time.time() - t0:.1f}s. Overall: {'PASS' if ok else 'FAIL'}_")
     out = "\n".join(lines)
     print(out)

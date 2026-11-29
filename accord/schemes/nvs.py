@@ -24,7 +24,7 @@ FIELDS = (
     Field("domicile_years", "Years domiciled in Navgarh", Kind.INT,
           "How many years have you lived (been domiciled) in Navgarh?",
           move=Move.UP_ONLY, effort=Effort.LOW, unit=" yrs", lo=0, hi=60,
-          how_to_change="You become eligible after {delta} more year(s) of domicile."),
+          how_to_change="You become eligible once you have {to} of domicile in Navgarh."),
     Field("class12_pct", "Class XII marks (%)", Kind.FLOAT,
           "What percentage did you score in your Class XII board exam?",
           why_fixed="Class XII results are final.", step=0.1, unit="%", lo=0, hi=100),
