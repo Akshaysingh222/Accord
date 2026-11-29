@@ -27,11 +27,12 @@ CSS = """
   --green:#2fa36b; --green-bg:rgba(47,163,107,.12); --amber:#d29a2f; --amber-bg:rgba(210,154,47,.12);
   --red:#d9534f; --red-bg:rgba(217,83,79,.12); --blue:#4c8dd6; --blue-bg:rgba(76,141,214,.12);
 }
-/* trim Streamlit's default top whitespace */
-header[data-testid="stHeader"]{background:transparent;height:3rem;}
-.block-container, [data-testid="stMainBlockContainer"]{padding-top:3.75rem !important;padding-bottom:3rem !important;max-width:1180px;}
-[data-testid="stSidebarHeader"]{height:1rem;min-height:1rem;padding:0;}
-[data-testid="stSidebarUserContent"]{padding-top:.25rem !important;}
+/* trim Streamlit's default top whitespace; hide the owner toolbar (Share/star/edit) */
+header[data-testid="stHeader"]{background:transparent;height:2rem;}
+[data-testid="stToolbar"], [data-testid="stDecoration"]{display:none !important;}
+.block-container, [data-testid="stMainBlockContainer"]{padding-top:1.5rem !important;padding-bottom:3rem !important;max-width:1180px;}
+[data-testid="stSidebarHeader"]{height:auto !important;min-height:0 !important;padding:.4rem .75rem 0 !important;}
+[data-testid="stSidebarUserContent"]{padding-top:0 !important;}
 h1,h2,h3{letter-spacing:-.01em;}
 
 /* masthead */
