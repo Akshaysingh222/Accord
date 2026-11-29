@@ -28,8 +28,8 @@ CSS = """
   --red:#d9534f; --red-bg:rgba(217,83,79,.12); --blue:#4c8dd6; --blue-bg:rgba(76,141,214,.12);
 }
 /* trim Streamlit's default top whitespace */
-header[data-testid="stHeader"]{background:transparent;height:2.5rem;}
-.block-container, [data-testid="stMainBlockContainer"]{padding-top:1.25rem !important;padding-bottom:3rem !important;max-width:1180px;}
+header[data-testid="stHeader"]{background:transparent;height:3rem;}
+.block-container, [data-testid="stMainBlockContainer"]{padding-top:3.75rem !important;padding-bottom:3rem !important;max-width:1180px;}
 [data-testid="stSidebarHeader"]{height:1rem;min-height:1rem;padding:0;}
 [data-testid="stSidebarUserContent"]{padding-top:.25rem !important;}
 h1,h2,h3{letter-spacing:-.01em;}
@@ -94,9 +94,9 @@ table.t td.muted{color:var(--muted);font-size:.8rem;}
 .tr .rt{flex:1;color:var(--text);font-size:.9rem;} .tr .rt small{color:var(--muted);}
 
 .note{color:var(--muted);font-size:.8rem;margin-top:10px;}
-.brand{font-size:1.35rem;font-weight:700;letter-spacing:.02em;color:var(--text);}
+.brand{font-size:2.3rem;font-weight:800;letter-spacing:.04em;line-height:1.1;color:var(--text);}
 .brand span{color:var(--green);}
-.brandsub{font-size:.78rem;color:var(--muted);margin-bottom:6px;}
+.brandsub{font-size:.85rem;color:var(--muted);margin:4px 0 10px;}
 </style>
 """
 st.markdown(CSS, unsafe_allow_html=True)
