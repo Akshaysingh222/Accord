@@ -1,5 +1,7 @@
 # Accord: a benefits agent that explains the "no"
 
+**Live demo: https://accord-navghar.streamlit.app** · each visitor gets a private sandbox · operator PIN `navgarh`
+
 People are told they don't qualify for a scheme and never learn **why**, or **what would change the answer**.
 Accord reads a person's situation, checks it against the rulebook, and for every "no" finds the
 **smallest change that would turn it into a "yes"**:
