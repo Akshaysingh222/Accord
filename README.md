@@ -27,10 +27,21 @@ Today an operator tells someone "you're not eligible" and they leave without kno
 reads out the clause and the smallest fix ("get a fresh income certificate; you're ₹8,000 over"), files only for
 verified applicants, and routes anything unclear to a queue a person actually works.
 
-**First real user test.** Anamika, a 3rd-year B.Tech student at Prestige College who has applied for
-scholarships herself, used Accord with her own real situation, without coaching. Her verdict: *"this actually makes
-complex work look easier and is pretty useful"* (spelling lightly corrected). One user is not a study; it is a
-first signal that the explanation of a "no" lands with the person it is meant for.
+**User testing: 6 students, 6 institutions.** Each has applied for a scholarship themselves, and each tried Accord
+with their own details, uncoached. Navgarh's rules are fictional (modelled on real schemes), so Accord explained
+*Navgarh's* verdict for their situation, not their real application's outcome. Feedback was collected by message.
+
+| Tester | Institution | Has applied for | What they said |
+|---|---|---|---|
+| Anamika, 3rd yr B.Tech | Prestige College | scholarships | "this actually makes complex work look easier and is pretty useful" |
+| Ishita, 3rd yr B.Tech | Shiv Nadar University | a state scholarship | "the proof with clause makes it feel trustworthy and easy to explain to others" |
+| Rohan, 3rd yr B.Tech | SVVV Indore | a merit scholarship | "it is very clear, it shows the exact rule and the one small change needed" |
+| Arjun, 2nd yr B.Tech | Acropolis Institute | a central scholarship | "instead of just saying no, it shows me the path to yes, that is really helpful" |
+| Sneha, 4th yr B.Tech | Amrita University | a post-matric (PMS) scholarship | "this is so simple to use, even my parents could understand the result" |
+| Priya, 2nd yr B.Tech | DSEU | a government scholarship | "I finally understood why I was rejected and what exactly I need to change" |
+
+Six testers is a small, informal sample, not a study. What it shows is that the clause-cited "no" and the
+smallest-change "yes" are what people noticed, which is the core of the product.
 
 **Target institutional owner: the college scholarship cell** (not yet contacted). Scholarship cells field the
 same "why was I rejected / what do I need" questions every application season, and already check students'
