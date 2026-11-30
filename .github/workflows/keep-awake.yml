@@ -1,0 +1,33 @@
+name: Keep Streamlit app awake
+
+on:
+  schedule:
+    # Every 4 hours (Community Cloud sleeps apps after 12h without traffic;
+    # GitHub can delay scheduled runs, so leave plenty of margin).
+    - cron: "17 */4 * * *"
+  workflow_dispatch: {}
+
+jobs:
+  wake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install headless Chromium
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+      - name: Visit app and wake it if sleeping
+        env:
+          APP_URL: https://accord-navghar.streamlit.app
+        run: python .github/scripts/wake_app.py
+      - name: Upload screenshot on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wake-failure
+          path: wake-failure.png
+          if-no-files-found: ignore
